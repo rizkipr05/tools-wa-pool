@@ -1,0 +1,20 @@
+{
+  "name": "wa-poll-excel",
+  "version": "1.0.0",
+  "description": "Aplikasi web WhatsApp QR Poll Scraper & Auto Export Excel",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node --no-warnings src/server.js",
+    "dev": "node --no-warnings --watch src/server.js",
+    "test": "node --no-warnings --test test/*.test.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^7.0.1",
+    "cors": "^2.8.5",
+    "exceljs": "^4.4.0",
+    "express": "^5.1.0",
+    "pino": "^9.6.0",
+    "qrcode": "^1.5.4"
+  }
+}

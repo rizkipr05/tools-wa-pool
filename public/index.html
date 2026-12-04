@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WA Poll to Excel — Auto Rekap Polling WhatsApp</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">WA</div>
+        <div>
+          <h1>WA Poll to Excel</h1>
+          <p class="subtitle">Scan QR WhatsApp &bull; Polling Chat Berkala &bull; Auto Export Excel</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="connBadge" class="badge badge-muted">Menghubungkan...</span>
+        <button id="btnSyncNow" class="btn btn-secondary" type="button">Sync Sekarang</button>
+        <button id="btnDownloadExcel" class="btn btn-primary" type="button">Download Excel (.xlsx)</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-layout">
+    <!-- Connection & Flow Section -->
+    <section class="grid-top">
+      <!-- QR / Session Card -->
+      <div class="card session-card">
+        <div class="card-header">
+          <h2>1. Koneksi Sesi WhatsApp Web</h2>
+          <div class="card-header-actions">
+            <button id="btnReconnect" class="btn btn-sm btn-secondary" type="button">Muat Ulang QR</button>
+            <button id="btnLogout" class="btn btn-sm btn-danger hidden" type="button">Logout / Ganti Akun</button>
+          </div>
+        </div>
+
+        <div id="qrPanel" class="qr-panel">
+          <div class="qr-box">
+            <img id="qrImage" class="hidden" alt="QR Code WhatsApp" />
+            <div id="qrPlaceholder" class="qr-placeholder">
+              <div class="spinner"></div>
+              <p id="qrStatusText">Mempersiapkan QR Code WhatsApp...</p>
+            </div>
+          </div>
+          <div class="qr-instructions">
+            <h3>Cara menghubungkan WhatsApp:</h3>
+            <ol>
+              <li>Buka aplikasi <strong>WhatsApp</strong> di HP Anda.</li>
+              <li>Ketuk menu <strong>Perangkat Tertaut (Linked Devices)</strong>.</li>
+              <li>Ketuk <strong>Tautkan Perangkat</strong> lalu arahkan kamera ke QR Code di samping.</li>
+              <li>Setelah terhubung, sistem otomatis melakukan polling chat &amp; rekap hasil vote.</li>
+            </ol>
+
+            <div class="pairing-box">
+              <div class="small-label">Atau tautkan pakai Nomor HP (jika scan QR gagal):</div>
+              <div class="inline-row">
+                <input id="pairingPhoneInput" class="input" type="tel" placeholder="Contoh: 081234567890" />
+                <button id="btnRequestPairing" class="btn btn-sm btn-primary" type="button">Buat Kode</button>
+              </div>
+              <div id="pairingCodeBox" class="pairing-code-display hidden">
+                <span>Masukkan kode ini di WA HP (<em>Tautkan dengan nomor telepon saja</em>):</span>
+                <strong id="pairingCodeValue">-</strong>
+              </div>
+            </div>
+
+            <p id="waErrorMsg" class="error-text hidden"></p>
+          </div>
+        </div>
+
+        <div id="connectedPanel" class="connected-panel hidden">
+          <div class="connected-profile">
+            <div class="avatar-dot">✓</div>
+            <div>
+              <div class="profile-label">Terhubung ke WhatsApp Web</div>
+              <div id="waAccountName" class="profile-name">-</div>
+              <div id="waAccountPhone" class="profile-phone">-</div>
+            </div>
+          </div>
+
+          <div class="polling-controls">
+            <div class="control-group">
+              <label for="pollIntervalSelect">Interval Polling Berkala</label>
+              <div class="inline-row">
+                <select id="pollIntervalSelect" class="input">
+                  <option value="5">Setiap 5 detik</option>
+                  <option value="10">Setiap 10 detik</option>
+                  <option value="15" selected>Setiap 15 detik</option>
+                  <option value="30">Setiap 30 detik</option>
+                  <option value="60">Setiap 1 menit</option>
+                  <option value="300">Setiap 5 menit</option>
+                </select>
+                <button id="btnSaveInterval" class="btn btn-sm btn-secondary" type="button">Simpan</button>
+              </div>
+            </div>
+
+            <div class="control-group">
+              <label for="clientModeSelect">Format Kolom [Client]</label>
+              <div class="inline-row">
+                <select id="clientModeSelect" class="input">
+                  <option value="group_only">Nama Grup / Chat</option>
+                  <option value="group_and_poll">Nama Grup - Judul Polling</option>
+                  <option value="poll_only">Judul Polling saja</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="auto-export-bar">
+            <div>
+              <div class="small-label">Auto-Generate Excel</div>
+              <div id="autoExportInfo" class="small-value">Belum ada file di-generate</div>
+            </div>
+            <button id="btnRegenerateExcel" class="btn btn-sm btn-secondary" type="button">Generate Ulang</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- KPI & Quick Guide Card -->
+      <div class="card stats-card">
+        <div class="card-header">
+          <h2>2. Ringkasan Data Polling</h2>
+          <span id="lastSyncBadge" class="muted-text">Sync terakhir: -</span>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-box">
+            <span class="kpi-label">Total Polling</span>
+            <strong id="kpiPolls" class="kpi-value">0</strong>
+          </div>
+          <div class="kpi-box">
+            <span class="kpi-label">Total Pembeli</span>
+            <strong id="kpiBuyers" class="kpi-value">0</strong>
+          </div>
+          <div class="kpi-box">
+            <span class="kpi-label">Pilihan Vote</span>
+            <strong id="kpiVotes" class="kpi-value">0</strong>
+          </div>
+          <div class="kpi-box accent">
+            <span class="kpi-label">Total Qty</span>
+            <strong id="kpiQty" class="kpi-value">0</strong>
+          </div>
+        </div>
+
+        <div class="tip-box">
+          <strong>Tips format Qty di Polling WA:</strong>
+          <p>
+            Tulis angka Qty di opsi polling seperti <code>Nasi Goreng x2</code>,
+            <code>Paket A (3)</code>, <code>Ayam Bakar - 4 pcs</code>, atau
+            <code>Item B qty: 2</code>. Jika tidak ada angka Qty, sistem otomatis mengisi <strong>Qty = 1</strong>.
+          </p>
+        </div>
+
+        <div class="demo-bar">
+          <span class="muted-text">Ingin uji tampilan tabel &amp; format Excel sebelum scan QR?</span>
+          <div class="inline-row">
+            <button id="btnSeedDemo" class="btn btn-sm btn-secondary" type="button">Muat Data Contoh</button>
+            <button id="btnClearDemo" class="btn btn-sm btn-ghost" type="button">Hapus Contoh</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Data Workspace Card -->
+    <section class="card data-card">
+      <!-- Active Poll Groups Indicator Strip -->
+      <div id="pollGroupsBanner" class="poll-groups-banner">
+        <div class="poll-groups-banner-header">
+          <div class="poll-groups-title">
+            <span class="status-dot"></span>
+            <strong>Grup dengan Polling Saat Ini:</strong>
+            <span id="pollGroupsCountBadge" class="pill pill-poll-active">0 grup</span>
+          </div>
+          <button id="btnScanHistory" class="btn btn-sm btn-secondary" type="button">Scan Riwayat Polling Grup</button>
+        </div>
+        <div id="pollGroupsChips" class="poll-groups-chips">
+          <span class="muted-text">Belum ada grup yang terdeteksi memiliki polling.</span>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="votes" type="button">Hasil Polling (Format Excel)</button>
+          <button class="tab" data-tab="polls" type="button">Daftar Polling (<span id="pollsTabCount">0</span>)</button>
+          <button class="tab" data-tab="summary" type="button">Rekap per Opsi</button>
+          <button class="tab" data-tab="groups" type="button">Grup &amp; Chat (<span id="selectedGroupsCount">0</span>)</button>
+          <button class="tab" data-tab="logs" type="button">Log Polling &amp; Sync</button>
+        </div>
+
+        <div class="filters">
+          <select id="groupFilter" class="input">
+            <option value="">Semua Grup &amp; Chat</option>
+          </select>
+          <select id="pollFilter" class="input">
+            <option value="">Semua Polling</option>
+          </select>
+          <button id="btnRenameClient" class="btn btn-sm btn-secondary hidden" type="button">Ubah Nama Client</button>
+          <input id="searchInput" class="input search-input" type="search" placeholder="Cari pembeli, no HP, opsi..." />
+        </div>
+      </div>
+
+      <!-- Tab 1: Votes Table -->
+      <div id="tab-votes" class="tab-panel active">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th class="col-center">No</th>
+                <th>[Client]</th>
+                <th>Nama Pembeli</th>
+                <th>No HP Pembeli</th>
+                <th>Opsi yang Dipilih beserta Qty</th>
+                <th class="col-center">Qty</th>
+                <th>Waktu Vote (Hari &amp; Jam)</th>
+                <th class="col-center">Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="votesTbody">
+              <tr>
+                <td colspan="8" class="empty-cell">Belum ada data polling. Scan QR WhatsApp atau klik "Muat Data Contoh".</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Tab 1B: List of All Polls in System -->
+      <div id="tab-polls" class="tab-panel hidden">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th class="col-center">No</th>
+                <th>Grup / [Client]</th>
+                <th>Judul Polling</th>
+                <th class="col-center">Jumlah Pembeli</th>
+                <th class="col-center">Total Qty</th>
+                <th>Update Terakhir</th>
+                <th class="col-center">Aksi</th>
+              </tr>
+            </thead>
+            <tbody id="pollsListTbody">
+              <tr>
+                <td colspan="7" class="empty-cell">Belum ada polling tersimpan di sistem.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Tab 2: Summary Table -->
+      <div id="tab-summary" class="tab-panel hidden">
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th class="col-center">No</th>
+                <th>[Client]</th>
+                <th>Nama Polling</th>
+                <th>Opsi</th>
+                <th class="col-center">Jumlah Pembeli</th>
+                <th class="col-center">Total Qty</th>
+              </tr>
+            </thead>
+            <tbody id="summaryTbody">
+              <tr>
+                <td colspan="6" class="empty-cell">Belum ada rekap opsi.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Tab 3: Group & Chat Picker -->
+      <div id="tab-groups" class="tab-panel hidden">
+        <div class="group-picker-bar">
+          <div>
+            <h3 class="sub-heading">Daftar Grup &amp; Chat WhatsApp Tersinkron</h3>
+            <p class="muted-text" style="margin: 2px 0 0;">
+              Centang satu atau beberapa grup/chat di bawah lalu klik <strong>Simpan Pilihan</strong> untuk memfilter data &amp; Excel. Jika tidak ada yang dicentang, semua grup &amp; chat ditampilkan.
+            </p>
+          </div>
+          <div class="inline-row" style="flex-wrap: wrap;">
+            <label class="toggle-inline">
+              <input id="onlyGroupsWithPollsCheck" type="checkbox" />
+              <span>Hanya yang ada polling</span>
+            </label>
+            <label class="toggle-inline">
+              <input id="onlyGroupsCheck" type="checkbox" />
+              <span>Hanya Grup WA</span>
+            </label>
+            <input id="groupSearchInput" class="input" type="search" placeholder="Cari nama grup / chat..." />
+            <button id="btnClearGroupSelection" class="btn btn-sm btn-secondary" type="button">Tampilkan Semua</button>
+            <button id="btnSaveGroupSelection" class="btn btn-sm btn-primary" type="button">Simpan Pilihan</button>
+          </div>
+        </div>
+        <div id="groupListContainer" class="group-grid">
+          <div class="empty-cell">Belum ada grup atau chat tersinkron.</div>
+        </div>
+      </div>
+
+      <!-- Tab 4: Sync & Message Logs -->
+      <div id="tab-logs" class="tab-panel hidden">
+        <div class="logs-grid">
+          <div>
+            <h3 class="sub-heading">Riwayat Polling Berkala (Backend Sync)</h3>
+            <div class="table-wrap">
+              <table class="data-table compact">
+                <thead>
+                  <tr>
+                    <th>Waktu</th>
+                    <th>Mode</th>
+                    <th>Grup</th>
+                    <th>Vote Diproses</th>
+                    <th>Status / Catatan</th>
+                  </tr>
+                </thead>
+                <tbody id="syncLogsTbody">
+                  <tr><td colspan="5" class="empty-cell">Belum ada log sync.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div>
+            <h3 class="sub-heading">Log Pesan Polling Masuk</h3>
+            <div class="table-wrap">
+              <table class="data-table compact">
+                <thead>
+                  <tr>
+                    <th>Waktu</th>
+                    <th>Tipe</th>
+                    <th>Ringkasan</th>
+                  </tr>
+                </thead>
+                <tbody id="msgLogsTbody">
+                  <tr><td colspan="3" class="empty-cell">Belum ada pesan polling tercatat.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden" role="status"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
