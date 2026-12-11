@@ -171,6 +171,7 @@ export class WhatsAppService extends EventEmitter {
     this.reconnectTimer = null;
     this.reconnectAttempts = 0;
     this.pollTimer = null;
+    this.initialSyncTimer = null;
     this.isSyncing = false;
     this.isScanningHistory = false;
     this.autoHistoryScanDone = false;
@@ -294,32 +295,7 @@ export class WhatsAppService extends EventEmitter {
         }
 
         if (connection === 'open') {
-          this.reconnectAttempts = 0;
-          this.autoHistoryScanDone = false;
-          this.qrDataUrl = null;
-          this.pairingCode = null;
-          this.status = 'connected';
-          this.lastError = null;
-
-          const normId = user.id ? jidNormalizedUser(user.id) : '';
-          const normLid = user.lid ? jidNormalizedUser(user.lid) : '';
-          this.syncMeFromSocket(sock);
-          if (!this.me) {
-            this.me = {
-              id: normId,
-              lid: normLid,
-              name: user.name || 'Akun WhatsApp',
-              phone: extractPhoneNumber(normId),
-            };
-          }
-          console.log(`[WA] Terhubung sebagai ${this.me.name} (${this.me.phone})`);
-          this.emitStatus();
-
-          // Start periodic chat/poll polling & trigger initial sync
-          this.startPollingLoop();
-          setTimeout(() => {
-            this.runPeriodicSync('initial').catch(() => {});
-          }, 2000);
+          this.handleConnectionOpen(sock);
         }
 
         if (connection === 'close') {
@@ -718,6 +694,10 @@ export class WhatsAppService extends EventEmitter {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+    if (this.initialSyncTimer) {
+      clearTimeout(this.initialSyncTimer);
+      this.initialSyncTimer = null;
+    }
   }
 
   updatePollInterval(seconds) {
@@ -827,6 +807,39 @@ export class WhatsAppService extends EventEmitter {
       this.isSyncing = false;
       this.emitStatus();
     }
+  }
+
+  handleConnectionOpen(sock) {
+    this.reconnectAttempts = 0;
+    this.autoHistoryScanDone = false;
+    this.qrDataUrl = null;
+    this.pairingCode = null;
+    this.status = 'connected';
+    this.lastError = null;
+
+    this.syncMeFromSocket(sock);
+    if (!this.me) {
+      const user = sock?.user || {};
+      const normId = user.id ? jidNormalizedUser(user.id) : '';
+      const normLid = user.lid ? jidNormalizedUser(user.lid) : '';
+      this.me = {
+        id: normId,
+        lid: normLid,
+        name: user.name || 'Akun WhatsApp',
+        phone: extractPhoneNumber(normId),
+      };
+    }
+    console.log(`[WA] Terhubung sebagai ${this.me.name} (${this.me.phone})`);
+    this.emitStatus();
+
+    // Start periodic chat/poll polling & trigger initial sync
+    this.startPollingLoop();
+    const gen = this.sessionGeneration;
+    this.initialSyncTimer = setTimeout(() => {
+      this.initialSyncTimer = null;
+      if (this.manualLogout || gen !== this.sessionGeneration || this.sock !== sock) return;
+      this.runPeriodicSync('initial').catch(() => {});
+    }, 2000);
   }
 
   syncMeFromSocket(sock) {

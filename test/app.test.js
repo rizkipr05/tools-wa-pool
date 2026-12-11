@@ -642,3 +642,45 @@ test('API /api/votes, /api/summary, and /api/export/excel return pollId data eve
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('WhatsAppService.handleConnectionOpen handles sock.user and missing sock.user without ReferenceError', async () => {
+  const db = new AppDatabase(':memory:');
+  const tmpAuth = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-poll-open-'));
+  const wa = new WhatsAppService({ db, authDir: tmpAuth });
+
+  try {
+    const sock = {
+      user: {
+        id: '6281234567890:12@s.whatsapp.net',
+        lid: '99887766@lid',
+        name: 'Admin Toko',
+      },
+    };
+    wa.sock = sock;
+    wa.qrDataUrl = 'data:image/png;base64,abc';
+    wa.handleConnectionOpen(sock);
+
+    assert.equal(wa.status, 'connected');
+    assert.equal(wa.qrDataUrl, null);
+    assert.equal(wa.me.id, '6281234567890@s.whatsapp.net');
+    assert.equal(wa.me.lid, '99887766@lid');
+    assert.equal(wa.me.phone, '6281234567890');
+    assert.equal(wa.me.name, 'Admin Toko');
+
+    wa.me = null;
+    const emptySock = {};
+    wa.sock = emptySock;
+    wa.handleConnectionOpen(emptySock);
+
+    assert.deepEqual(wa.me, {
+      id: '',
+      lid: '',
+      name: 'Akun WhatsApp',
+      phone: '-',
+    });
+  } finally {
+    await wa.shutdown();
+    db.close();
+    fs.rmSync(tmpAuth, { recursive: true, force: true });
+  }
+});
