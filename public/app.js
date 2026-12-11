@@ -202,7 +202,7 @@ async function loadPollsDropdown() {
       pollCount: 0,
       totalQty: 0,
     };
-    if (p.client_name) cur.name = p.client_name;
+    if (p.client_name && p.client_name !== p.chat_jid) cur.name = p.client_name;
     cur.pollCount += 1;
     cur.totalQty += Number(p.total_qty) || 0;
     chatInfoMap.set(p.chat_jid, cur);
@@ -515,8 +515,34 @@ async function loadVotes() {
   const tbody = el('votesTbody');
 
   if (!votes || votes.length === 0) {
-    tbody.innerHTML =
-      '<tr><td colspan="8" class="empty-cell">Belum ada data polling. Scan QR WhatsApp atau klik "Muat Data Contoh".</td></tr>';
+    const matchingPolls = state.polls.filter(
+      (p) => (!state.chatJid || p.chat_jid === state.chatJid) && (!state.pollId || p.poll_id === state.pollId)
+    );
+    const hiddenByGroupFilter =
+      !state.chatJid &&
+      !state.pollId &&
+      state.selectedGroupJids.size > 0 &&
+      matchingPolls.some((p) => p.is_demo !== 1 && !state.selectedGroupJids.has(p.chat_jid));
+
+    if (hiddenByGroupFilter) {
+      tbody.innerHTML =
+        '<tr><td colspan="8" class="empty-cell">Ada polling di grup lain yang sedang tersembunyi oleh filter "Grup &amp; Chat". <button type="button" id="btnResetGroupFilterInline" class="btn btn-sm btn-secondary" style="margin-left:8px;">Tampilkan Semua Grup</button></td></tr>';
+      el('btnResetGroupFilterInline')?.addEventListener('click', () => el('btnClearGroupSelection')?.click());
+    } else if (matchingPolls.length > 0 && !state.search) {
+      const titles = matchingPolls
+        .slice(0, 3)
+        .map((p) => `"${escapeHtml(p.poll_name)}"`)
+        .join(', ');
+      const extra = matchingPolls.length > 3 ? ` (+${matchingPolls.length - 3} lainnya)` : '';
+      tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">Polling sudah terdeteksi (${matchingPolls.length} polling: ${titles}${extra}), tetapi belum ada suara/vote yang masuk. <button type="button" id="btnGotoPollsTab" class="btn btn-sm btn-secondary" style="margin-left:8px;">Lihat Daftar Polling</button></td></tr>`;
+      el('btnGotoPollsTab')?.addEventListener('click', () => document.querySelector('.tab[data-tab="polls"]')?.click());
+    } else if (state.search) {
+      tbody.innerHTML =
+        '<tr><td colspan="8" class="empty-cell">Tidak ada data vote yang cocok dengan kata kunci pencarian.</td></tr>';
+    } else {
+      tbody.innerHTML =
+        '<tr><td colspan="8" class="empty-cell">Belum ada data polling. Scan QR WhatsApp, buat polling di WA, atau klik "Scan Riwayat Polling Grup".</td></tr>';
+    }
     return;
   }
 
@@ -660,6 +686,7 @@ function connectSSE() {
       const payload = JSON.parse(evt.data);
       renderStats(payload.stats);
       renderExportMeta(payload.latestExport);
+      refreshAllData().catch(() => {});
     } catch {
       // ignore
     }

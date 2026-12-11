@@ -222,7 +222,7 @@ export function createApp({
     const chatJid = String(req.query.chatJid || '');
     const search = String(req.query.search || '');
     const includeDemo = req.query.includeDemo !== 'false';
-    const chatJids = chatJid ? [] : db.getSelectedGroupJids();
+    const chatJids = chatJid || pollId ? [] : db.getSelectedGroupJids();
 
     const rows = db.listVotes({ pollId, chatJid, chatJids, search, includeDemo }).map((r) => {
       const waktu = formatVoteTime(r.voted_at, timeZone);
@@ -252,7 +252,7 @@ export function createApp({
     const pollId = String(req.query.pollId || '');
     const chatJid = String(req.query.chatJid || '');
     const includeDemo = req.query.includeDemo !== 'false';
-    const chatJids = chatJid ? [] : db.getSelectedGroupJids();
+    const chatJids = chatJid || pollId ? [] : db.getSelectedGroupJids();
     res.json({ summary: db.getVoteSummary({ pollId, chatJid, chatJids, includeDemo }) });
   });
 

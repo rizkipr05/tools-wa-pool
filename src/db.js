@@ -429,6 +429,8 @@ export class AppDatabase {
           p.chat_jid,
           COALESCE(NULLIF(p.client_name, ''), NULLIF(c.name, ''), p.chat_jid) AS client_name,
           p.poll_name,
+          p.creator_jid,
+          p.creator_lid,
           p.options_json,
           p.selectable_count,
           p.is_demo,
@@ -710,7 +712,12 @@ export class AppDatabase {
       );
   }
 
-  listPendingPollUpdates(maxAttempts = 10) {
+  listPendingPollUpdates(maxAttempts = 50, pollId = '') {
+    if (pollId) {
+      return this.db
+        .prepare('SELECT * FROM pending_poll_updates WHERE poll_id = ? AND attempts < ? ORDER BY created_at ASC LIMIT 100')
+        .all(pollId, maxAttempts);
+    }
     return this.db
       .prepare('SELECT * FROM pending_poll_updates WHERE attempts < ? ORDER BY created_at ASC LIMIT 100')
       .all(maxAttempts);

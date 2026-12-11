@@ -420,3 +420,225 @@ test('WhatsAppService tracks oldest message anchor and requests on-demand group 
   db.close();
   fs.rmSync(tmpAuth, { recursive: true, force: true });
 });
+
+test('WhatsAppService unwraps deviceSentMessage/ephemeral/V4 polls and immediately processes pending votes', () => {
+  const db = new AppDatabase(':memory:');
+  const tmpAuth = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-poll-unwrap-'));
+  const wa = new WhatsAppService({ db, authDir: tmpAuth });
+
+  const chatJid = '120363444555666@g.us';
+  const creatorJid = '6281111111111@s.whatsapp.net';
+  const voterJid = '6283333333333@s.whatsapp.net';
+  const pollId = 'POLL_DEVICE_SENT_01';
+  const pollEncKey = crypto.randomBytes(32);
+
+  wa.me = { id: creatorJid, lid: '', name: 'Saya', phone: '6281111111111' };
+  db.upsertChat({ jid: chatJid, name: 'Grup Order Hari Ini', isGroup: true });
+
+  // Vote arrives before poll creation
+  const encryptedVote = encryptMockPollVote({
+    pollEncKey,
+    pollCreatorJid: creatorJid,
+    pollMsgId: pollId,
+    voterJid,
+    selectedOptions: ['Bakso Urat x2'],
+  });
+  wa.ingestMessage({
+    key: { id: 'VOTE_EARLY_1', remoteJid: chatJid, participant: voterJid, fromMe: false },
+    pushName: 'Sari',
+    messageTimestamp: 1797100100,
+    message: {
+      pollUpdateMessage: {
+        pollCreationMessageKey: { id: pollId, remoteJid: chatJid, fromMe: true },
+        vote: encryptedVote,
+        senderTimestampMs: 1797100100000,
+      },
+    },
+  });
+  assert.equal(db.listPendingPollUpdates().length, 1);
+
+  // Poll creation arrives wrapped in deviceSentMessage + ephemeralMessage + pollCreationMessageV4
+  wa.ingestMessage({
+    key: { id: pollId, remoteJid: chatJid, fromMe: true },
+    messageTimestamp: 1797100000,
+    message: {
+      deviceSentMessage: {
+        destinationJid: chatJid,
+        message: {
+          ephemeralMessage: {
+            message: {
+              messageContextInfo: { messageSecret: pollEncKey },
+              pollCreationMessageV4: {
+                message: {
+                  pollCreationMessageV3: {
+                    name: 'PO Hari Ini',
+                    options: [{ optionName: 'Bakso Urat x2' }, { optionName: 'Mie Ayam (1)' }],
+                    selectableOptionsCount: 0,
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  });
+
+  // Poll must be recorded and pending vote immediately decrypted without waiting for periodic sync
+  const polls = db.listPolls();
+  assert.equal(polls.length, 1);
+  assert.equal(polls[0].poll_name, 'PO Hari Ini');
+  assert.equal(db.listPendingPollUpdates().length, 0);
+  const votes = db.listVotes();
+  assert.equal(votes.length, 1);
+  assert.equal(votes[0].qty, 2);
+  assert.equal(votes[0].buyer_name, 'Sari');
+
+  // Also verify pollCreationOptionImageMessage wrapper + encKey fallback
+  wa.ingestMessage({
+    key: { id: 'POLL_IMG_OPT_01', remoteJid: chatJid, fromMe: true },
+    messageTimestamp: 1797100200,
+    message: {
+      pollCreationOptionImageMessage: {
+        message: {
+          pollCreationMessageV5: {
+            encKey: crypto.randomBytes(32),
+            name: 'PO Gambar Opsi',
+            options: [{ optionName: 'Menu A' }],
+            selectableOptionsCount: 1,
+          },
+        },
+      },
+    },
+  });
+  assert.equal(db.listPolls().length, 2);
+  assert.ok(db.getPollById('POLL_IMG_OPT_01')?.message_secret_b64);
+
+  db.close();
+  fs.rmSync(tmpAuth, { recursive: true, force: true });
+});
+
+test('resolveLidMappingsFromSocket resolves LIDs in pending_poll_updates so stuck votes decrypt', async () => {
+  const db = new AppDatabase(':memory:');
+  const tmpAuth = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-poll-lid-pending-'));
+  const wa = new WhatsAppService({ db, authDir: tmpAuth });
+
+  const chatJid = '120363777888999@g.us';
+  const creatorJid = '6281111111111@s.whatsapp.net';
+  const voterPn = '6284444444444@s.whatsapp.net';
+  const voterLid = '44444444444@lid';
+  const pollId = 'POLL_LID_PENDING';
+  const pollEncKey = crypto.randomBytes(32);
+
+  db.upsertChat({ jid: chatJid, name: 'Grup LID Test', isGroup: true });
+  wa.ingestMessage({
+    key: { id: pollId, remoteJid: chatJid, participant: creatorJid, fromMe: false },
+    messageTimestamp: 1797100000,
+    message: {
+      messageContextInfo: { messageSecret: pollEncKey },
+      pollCreationMessageV3: {
+        name: 'Polling LID',
+        options: [{ optionName: 'Paket 1 x3' }],
+        selectableOptionsCount: 1,
+      },
+    },
+  });
+
+  // Vote encrypted using PN, but arrives with only LID in key (mapping not yet in SQLite contacts)
+  const encryptedVote = encryptMockPollVote({
+    pollEncKey,
+    pollCreatorJid: creatorJid,
+    pollMsgId: pollId,
+    voterJid: voterPn,
+    selectedOptions: ['Paket 1 x3'],
+  });
+  wa.ingestMessage({
+    key: { id: 'VOTE_LID_1', remoteJid: chatJid, participant: voterLid, fromMe: false },
+    pushName: 'Andi LID',
+    messageTimestamp: 1797100050,
+    message: {
+      pollUpdateMessage: {
+        pollCreationMessageKey: { id: pollId, remoteJid: chatJid, participant: creatorJid, fromMe: false },
+        vote: encryptedVote,
+        senderTimestampMs: 1797100050000,
+      },
+    },
+  });
+
+  assert.equal(db.listPendingPollUpdates().length, 1);
+  assert.equal(db.listVotes().length, 0);
+
+  // Connected socket provides LID -> PN mapping via signalRepository
+  wa.status = 'connected';
+  wa.sock = {
+    groupFetchAllParticipating: async () => ({}),
+    signalRepository: {
+      lidMapping: {
+        getPNForLID: async (lid) => (lid === voterLid ? voterPn : null),
+      },
+    },
+  };
+
+  const syncRes = await wa.runPeriodicSync('periodic');
+  assert.equal(syncRes.ok, true);
+  assert.equal(db.listPendingPollUpdates().length, 0);
+  const votes = db.listVotes();
+  assert.equal(votes.length, 1);
+  assert.equal(votes[0].buyer_phone, '6284444444444');
+  assert.equal(votes[0].qty, 3);
+
+  db.close();
+  fs.rmSync(tmpAuth, { recursive: true, force: true });
+});
+
+test('API /api/votes, /api/summary, and /api/export/excel return pollId data even when selected_group_jids filters other groups', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-poll-filter-'));
+  const { app, db } = createApp({
+    dbPath: path.join(tmpDir, 'test.db'),
+    authDir: path.join(tmpDir, 'auth'),
+    exportDir: path.join(tmpDir, 'exports'),
+    autoConnectWhatsApp: false,
+  });
+
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    db.upsertChat({ jid: '1203630001@g.us', name: 'Grup Lama', isGroup: true });
+    db.upsertChat({ jid: '1203630002@g.us', name: 'Grup Baru', isGroup: true });
+    db.upsertPoll({
+      pollId: 'POLL_BARU_1',
+      chatJid: '1203630002@g.us',
+      pollName: 'Polling Baru Hari Ini',
+      options: [{ optionName: 'Ayam Bakar x2' }],
+    });
+    db.replaceVoterSelection({
+      pollId: 'POLL_BARU_1',
+      voterJid: '62855555555@s.whatsapp.net',
+      buyerName: 'Dina',
+      selectedOptionNames: ['Ayam Bakar x2'],
+    });
+    // Restrict group filter to Grup Lama only
+    db.setSetting('selected_group_jids', JSON.stringify(['1203630001@g.us']));
+
+    const votesRes = await fetch(`${baseUrl}/api/votes?pollId=POLL_BARU_1`);
+    const votesJson = await votesRes.json();
+    assert.equal(votesJson.total, 1);
+
+    const summaryRes = await fetch(`${baseUrl}/api/summary?pollId=POLL_BARU_1`);
+    const summaryJson = await summaryRes.json();
+    assert.equal(summaryJson.summary.length, 1);
+
+    const xlRes = await fetch(`${baseUrl}/api/export/excel?pollId=POLL_BARU_1`);
+    assert.equal(xlRes.status, 200);
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(Buffer.from(await xlRes.arrayBuffer()));
+    assert.equal(wb.getWorksheet('Hasil Polling WA').getRow(5).getCell(4).value, 'Dina');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

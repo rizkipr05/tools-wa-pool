@@ -59,7 +59,11 @@ export function buildExcelWorkbook({
 }) {
   const timeZone = db.getSetting('timezone', 'Asia/Jakarta');
   const clientMode = db.getSetting('client_label_mode', 'group_only');
-  const activeChatJids = Array.isArray(chatJids) ? chatJids : db.getSelectedGroupJids();
+  const activeChatJids = Array.isArray(chatJids)
+    ? chatJids
+    : chatJid || pollId
+      ? []
+      : db.getSelectedGroupJids();
   const votes = db.listVotes({ pollId, chatJid, chatJids: activeChatJids, search, includeDemo });
   const summary = db.getVoteSummary({ pollId, chatJid, chatJids: activeChatJids, includeDemo });
 
