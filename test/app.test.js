@@ -684,3 +684,187 @@ test('WhatsAppService.handleConnectionOpen handles sock.user and missing sock.us
     fs.rmSync(tmpAuth, { recursive: true, force: true });
   }
 });
+
+test('Batch ingestGroups uses SQLite transaction and completes 60 groups / 6000 participants rapidly without double ingestion', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-poll-perf-'));
+  const db = new AppDatabase(path.join(tmpDir, 'perf.db'));
+  const wa = new WhatsAppService({ db, authDir: path.join(tmpDir, 'auth') });
+
+  try {
+    const groupsMap = {};
+    for (let g = 0; g < 60; g++) {
+      const gid = `1203630000${String(g).padStart(4, '0')}@g.us`;
+      const participants = [];
+      for (let p = 0; p < 100; p++) {
+        const num = `6281${String(g).padStart(2, '0')}${String(p).padStart(6, '0')}`;
+        participants.push({
+          id: `${num}@s.whatsapp.net`,
+          lid: `${100000 + g * 100 + p}@lid`,
+        });
+      }
+      groupsMap[gid] = { id: gid, subject: `Grup ${g}`, participants };
+    }
+
+    wa.status = 'connected';
+    wa.sock = {
+      groupFetchAllParticipating: async () => groupsMap,
+    };
+
+    const t0 = Date.now();
+    const res = await wa.runPeriodicSync('initial');
+    const elapsedMs = Date.now() - t0;
+
+    assert.equal(res.ok, true);
+    assert.equal(res.groupsSynced, 60);
+    assert.equal(db.getStats().total_groups, 60);
+    assert.equal(db.getStats().anchored_groups, 0);
+    assert.ok(elapsedMs < 2000, `Expected batched group sync < 2000ms, took ${elapsedMs}ms`);
+  } finally {
+    await wa.shutdown();
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Live message recovery auto-requests history on first group anchor and missing poll vote, and nested transactions work', async () => {
+  const db = new AppDatabase(':memory:');
+  const tmpAuth = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-poll-rec-'));
+  const wa = new WhatsAppService({ db, authDir: tmpAuth });
+
+  try {
+    const calls = [];
+    wa.status = 'connected';
+    wa.sock = {
+      fetchMessageHistory: async (count, key, ts) => {
+        calls.push({ count, key, ts });
+        return 'ok';
+      },
+    };
+
+    const chat1 = '120363111000111@g.us';
+    const chat2 = '120363111000222@g.us';
+    db.upsertChat({ jid: chat1, name: 'Grup 1', isGroup: true });
+    db.upsertChat({ jid: chat2, name: 'Grup 2', isGroup: true });
+
+    // 1. First message in chat1 establishes anchor and triggers automatic 50-msg history scan
+    wa.ingestMessage(
+      {
+        key: { id: 'FIRST_MSG_1', remoteJid: chat1, participant: '62811111111@s.whatsapp.net', fromMe: false },
+        messageTimestamp: 1797313500,
+        message: { conversation: 'halo' },
+      },
+      { allowHistoryRecovery: true }
+    );
+    assert.equal(db.getStats().anchored_groups, 1);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].key.remoteJid, chat1);
+    assert.equal(calls[0].key.id, 'FIRST_MSG_1');
+
+    // 2. Vote for missing poll in chat2 establishes anchor and triggers missing-poll history recovery
+    wa.ingestMessage(
+      {
+        key: { id: 'VOTE_FOR_MISSING', remoteJid: chat2, participant: '62822222222@s.whatsapp.net', fromMe: false },
+        messageTimestamp: 1797313600,
+        message: {
+          pollUpdateMessage: {
+            pollCreationMessageKey: { id: 'OLD_POLL_ID', remoteJid: chat2, fromMe: false },
+            vote: { encPayload: Buffer.from([1, 2, 3]), encIv: Buffer.from([4, 5, 6]) },
+            senderTimestampMs: 1797313600000,
+          },
+        },
+      },
+      { allowHistoryRecovery: true }
+    );
+    assert.equal(db.getStats().anchored_groups, 2);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].key.remoteJid, chat2);
+    assert.equal(db.listPendingPollUpdates().length, 1);
+
+    // 3. Nested transaction with replaceVoterSelection inside runInTransaction
+    const pollEncKey = crypto.randomBytes(32);
+    const creator = '62833333333@s.whatsapp.net';
+    const voter = '62844444444@s.whatsapp.net';
+    db.runInTransaction(() => {
+      wa.ingestMessage({
+        key: { id: 'NESTED_POLL_1', remoteJid: chat1, participant: creator, fromMe: false },
+        messageTimestamp: 1797313700,
+        message: {
+          messageContextInfo: { messageSecret: pollEncKey },
+          pollCreationMessageV3: {
+            name: 'PO Nested',
+            options: [{ optionName: 'Menu X x2' }],
+            selectableOptionsCount: 1,
+          },
+        },
+      });
+      const encryptedVote = encryptMockPollVote({
+        pollEncKey,
+        pollCreatorJid: creator,
+        pollMsgId: 'NESTED_POLL_1',
+        voterJid: voter,
+        selectedOptions: ['Menu X x2'],
+      });
+      wa.ingestMessage({
+        key: { id: 'NESTED_VOTE_1', remoteJid: chat1, participant: voter, fromMe: false },
+        pushName: 'Tono',
+        messageTimestamp: 1797313710,
+        message: {
+          pollUpdateMessage: {
+            pollCreationMessageKey: { id: 'NESTED_POLL_1', remoteJid: chat1, participant: creator, fromMe: false },
+            vote: encryptedVote,
+            senderTimestampMs: 1797313710000,
+          },
+        },
+      });
+    });
+
+    assert.equal(db.listVotes({ pollId: 'NESTED_POLL_1' }).length, 1);
+    assert.equal(db.listVotes({ pollId: 'NESTED_POLL_1' })[0].qty, 2);
+  } finally {
+    await wa.shutdown();
+    db.close();
+    fs.rmSync(tmpAuth, { recursive: true, force: true });
+  }
+});
+
+test('Manual sync awaits in-flight sync instead of skipping, and newsletter messages are ignored', async () => {
+  const db = new AppDatabase(':memory:');
+  const tmpAuth = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-poll-manual-'));
+  const wa = new WhatsAppService({ db, authDir: tmpAuth });
+
+  try {
+    let resolveGroups;
+    wa.status = 'connected';
+    wa.sock = {
+      groupFetchAllParticipating: () =>
+        new Promise((resolve) => {
+          resolveGroups = resolve;
+        }),
+    };
+
+    const periodicPromise = wa.runPeriodicSync('periodic');
+    const manualPromise = wa.runPeriodicSync('manual');
+
+    resolveGroups({
+      '120363999000111@g.us': { id: '120363999000111@g.us', subject: 'Grup Cepat', participants: [] },
+    });
+
+    const [periodicRes, manualRes] = await Promise.all([periodicPromise, manualPromise]);
+    assert.equal(periodicRes.ok, true);
+    assert.equal(manualRes.ok, true);
+    assert.equal(manualRes.groupsSynced, 1);
+
+    // Newsletter messages must be ignored
+    const changed = wa.ingestMessage({
+      key: { id: 'NL_1', remoteJid: '120363424282957443@newsletter', fromMe: false },
+      messageTimestamp: 1797313800,
+      message: { conversation: 'channel post' },
+    });
+    assert.equal(changed, false);
+    assert.equal(db.listChats().some((c) => c.jid.endsWith('@newsletter')), false);
+  } finally {
+    await wa.shutdown();
+    db.close();
+    fs.rmSync(tmpAuth, { recursive: true, force: true });
+  }
+});

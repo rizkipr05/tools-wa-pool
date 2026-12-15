@@ -18,7 +18,10 @@ export class AppDatabase {
     }
     this.dbPath = dbPath;
     this.db = new DatabaseSync(dbPath);
+    this._txDepth = 0;
+    this.stmts = null;
     this.initSchema();
+    this.initStatements();
   }
 
   initSchema() {
@@ -152,6 +155,94 @@ export class AppDatabase {
     }
   }
 
+  initStatements() {
+    this.stmts = {
+      upsertChat: this.db.prepare(`
+        INSERT INTO chats (jid, name, is_group, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(jid) DO UPDATE SET
+          name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
+          is_group = CASE WHEN excluded.is_group = 1 THEN 1 ELSE chats.is_group END,
+          updated_at = excluded.updated_at
+      `),
+      updateUnnamedPollsForChat: this.db.prepare(`
+        UPDATE polls
+        SET client_name = ?, updated_at = ?
+        WHERE chat_jid = ? AND (client_name = '' OR client_name = chat_jid)
+      `),
+      recordChatOldestMessage: this.db.prepare(`
+        INSERT INTO chats (jid, name, is_group, oldest_msg_id, oldest_msg_from_me, oldest_msg_ts, updated_at)
+        VALUES (?, '', ?, ?, ?, ?, ?)
+        ON CONFLICT(jid) DO UPDATE SET
+          oldest_msg_id = CASE
+            WHEN chats.oldest_msg_ts = 0 OR excluded.oldest_msg_ts < chats.oldest_msg_ts THEN excluded.oldest_msg_id
+            ELSE chats.oldest_msg_id
+          END,
+          oldest_msg_from_me = CASE
+            WHEN chats.oldest_msg_ts = 0 OR excluded.oldest_msg_ts < chats.oldest_msg_ts THEN excluded.oldest_msg_from_me
+            ELSE chats.oldest_msg_from_me
+          END,
+          oldest_msg_ts = CASE
+            WHEN chats.oldest_msg_ts = 0 OR excluded.oldest_msg_ts < chats.oldest_msg_ts THEN excluded.oldest_msg_ts
+            ELSE chats.oldest_msg_ts
+          END
+      `),
+      hasChatHistoryAnchor: this.db.prepare(`
+        SELECT 1 AS ok FROM chats WHERE jid = ? AND oldest_msg_id != '' AND oldest_msg_ts > 0 LIMIT 1
+      `),
+      upsertContact: this.db.prepare(`
+        INSERT INTO contacts (jid, lid, phone, name, push_name, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(jid) DO UPDATE SET
+          lid = CASE WHEN excluded.lid != '' THEN excluded.lid ELSE contacts.lid END,
+          phone = CASE WHEN excluded.phone != '' THEN excluded.phone ELSE contacts.phone END,
+          name = CASE WHEN excluded.name != '' THEN excluded.name ELSE contacts.name END,
+          push_name = CASE WHEN excluded.push_name != '' THEN excluded.push_name ELSE contacts.push_name END,
+          updated_at = excluded.updated_at
+      `),
+    };
+  }
+
+  runInTransaction(fn) {
+    if (this._txDepth > 0) {
+      const sp = `sp_${this._txDepth}`;
+      this.db.exec(`SAVEPOINT ${sp}`);
+      this._txDepth += 1;
+      try {
+        const result = fn();
+        this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        return result;
+      } catch (err) {
+        try {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+          this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+        } catch {
+          // ignore rollback error
+        }
+        throw err;
+      } finally {
+        this._txDepth -= 1;
+      }
+    }
+
+    this._txDepth += 1;
+    this.db.exec('BEGIN');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    } finally {
+      this._txDepth -= 1;
+    }
+  }
+
   close() {
     this.db.close();
   }
@@ -180,27 +271,19 @@ export class AppDatabase {
     const norm = normalizeJid(jid);
     if (!norm) return;
     const now = Date.now();
-    this.db
-      .prepare(`
-        INSERT INTO chats (jid, name, is_group, updated_at)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(jid) DO UPDATE SET
-          name = CASE WHEN excluded.name != '' THEN excluded.name ELSE chats.name END,
-          is_group = CASE WHEN excluded.is_group = 1 THEN 1 ELSE chats.is_group END,
-          updated_at = excluded.updated_at
-      `)
-      .run(norm, (name || '').trim(), isGroup ? 1 : 0, now);
+    const cleanName = (name || '').trim();
+    this.stmts.upsertChat.run(norm, cleanName, isGroup ? 1 : 0, now);
 
     // Refresh polls in this chat that don't have a custom client_name yet
-    if (name && name.trim()) {
-      this.db
-        .prepare(`
-          UPDATE polls
-          SET client_name = ?, updated_at = ?
-          WHERE chat_jid = ? AND (client_name = '' OR client_name = chat_jid)
-        `)
-        .run(name.trim(), now, norm);
+    if (cleanName) {
+      this.stmts.updateUnnamedPollsForChat.run(cleanName, now, norm);
     }
+  }
+
+  hasChatHistoryAnchor(chatJid) {
+    const norm = normalizeJid(chatJid);
+    if (!norm) return false;
+    return Boolean(this.stmts.hasChatHistoryAnchor.get(norm));
   }
 
   recordChatOldestMessage({ chatJid, msgId, fromMe = false, timestampMs = 0 }) {
@@ -208,25 +291,14 @@ export class AppDatabase {
     const ts = Number(timestampMs) || 0;
     if (!norm || !msgId || ts <= 0) return;
     const now = Date.now();
-    this.db
-      .prepare(`
-        INSERT INTO chats (jid, name, is_group, oldest_msg_id, oldest_msg_from_me, oldest_msg_ts, updated_at)
-        VALUES (?, '', ?, ?, ?, ?, ?)
-        ON CONFLICT(jid) DO UPDATE SET
-          oldest_msg_id = CASE
-            WHEN chats.oldest_msg_ts = 0 OR excluded.oldest_msg_ts < chats.oldest_msg_ts THEN excluded.oldest_msg_id
-            ELSE chats.oldest_msg_id
-          END,
-          oldest_msg_from_me = CASE
-            WHEN chats.oldest_msg_ts = 0 OR excluded.oldest_msg_ts < chats.oldest_msg_ts THEN excluded.oldest_msg_from_me
-            ELSE chats.oldest_msg_from_me
-          END,
-          oldest_msg_ts = CASE
-            WHEN chats.oldest_msg_ts = 0 OR excluded.oldest_msg_ts < chats.oldest_msg_ts THEN excluded.oldest_msg_ts
-            ELSE chats.oldest_msg_ts
-          END
-      `)
-      .run(norm, norm.endsWith('@g.us') ? 1 : 0, String(msgId), fromMe ? 1 : 0, ts, now);
+    this.stmts.recordChatOldestMessage.run(
+      norm,
+      norm.endsWith('@g.us') ? 1 : 0,
+      String(msgId),
+      fromMe ? 1 : 0,
+      ts,
+      now
+    );
   }
 
   listChatsWithHistoryAnchor({ onlyGroups = true, chatJid = '' } = {}) {
@@ -291,25 +363,14 @@ export class AppDatabase {
       phone || (normJid.endsWith('@s.whatsapp.net') ? extractPhoneNumber(normJid) : '');
     const now = Date.now();
 
-    this.db
-      .prepare(`
-        INSERT INTO contacts (jid, lid, phone, name, push_name, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(jid) DO UPDATE SET
-          lid = CASE WHEN excluded.lid != '' THEN excluded.lid ELSE contacts.lid END,
-          phone = CASE WHEN excluded.phone != '' THEN excluded.phone ELSE contacts.phone END,
-          name = CASE WHEN excluded.name != '' THEN excluded.name ELSE contacts.name END,
-          push_name = CASE WHEN excluded.push_name != '' THEN excluded.push_name ELSE contacts.push_name END,
-          updated_at = excluded.updated_at
-      `)
-      .run(
-        keyJid,
-        normLid,
-        derivedPhone,
-        (name || '').trim(),
-        (pushName || '').trim(),
-        now
-      );
+    this.stmts.upsertContact.run(
+      keyJid,
+      normLid,
+      derivedPhone,
+      (name || '').trim(),
+      (pushName || '').trim(),
+      now
+    );
   }
 
   resolveContact(jid, lid = '') {
@@ -483,8 +544,7 @@ export class AppDatabase {
     const now = Date.now();
     const voteTs = Number(votedAtMs) || now;
 
-    this.db.exec('BEGIN');
-    try {
+    return this.runInTransaction(() => {
       // Remove previous selections by this voter on this poll (supports vote changes / uncheck)
       this.db
         .prepare("DELETE FROM votes WHERE poll_id = ? AND (voter_jid = ? OR (? != '' AND voter_lid = ?))")
@@ -522,12 +582,8 @@ export class AppDatabase {
       }
 
       this.db.prepare('UPDATE polls SET updated_at = ? WHERE poll_id = ?').run(now, pollId);
-      this.db.exec('COMMIT');
       return { inserted };
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+    });
   }
 
   /**
@@ -537,6 +593,7 @@ export class AppDatabase {
     const votes = this.db
       .prepare('SELECT id, voter_jid, voter_lid, buyer_name, buyer_phone FROM votes')
       .all();
+    if (votes.length === 0) return 0;
 
     const updateStmt = this.db.prepare(
       'UPDATE votes SET buyer_name = ?, buyer_phone = ?, updated_at = ? WHERE id = ?'
@@ -544,37 +601,39 @@ export class AppDatabase {
     const now = Date.now();
     let updatedCount = 0;
 
-    for (const v of votes) {
-      const contact = this.resolveContact(v.voter_jid, v.voter_lid);
-      if (!contact) continue;
+    this.runInTransaction(() => {
+      for (const v of votes) {
+        const contact = this.resolveContact(v.voter_jid, v.voter_lid);
+        if (!contact) continue;
 
-      const betterPhone =
-        contact.phone && (!v.buyer_phone || v.buyer_phone.startsWith('LID:') || v.buyer_phone === '-')
-          ? contact.phone
-          : v.buyer_phone;
-      const candidateName = contact.name || contact.push_name;
-      const isGenericName =
-        !v.buyer_name ||
-        v.buyer_name === v.buyer_phone ||
-        v.buyer_name.startsWith('LID:') ||
-        v.buyer_name.includes('∙') ||
-        v.buyer_name.includes('•') ||
-        /^\+?\d{8,}$/.test(v.buyer_name);
-      const isCandidateClean =
-        candidateName && !candidateName.includes('∙') && !candidateName.includes('•');
-      const hasResolvedPhone = betterPhone && !betterPhone.startsWith('LID:') && betterPhone !== '-';
-      const betterName =
-        isCandidateClean && isGenericName
-          ? candidateName
-          : v.buyer_name.startsWith('LID:') && hasResolvedPhone
-            ? betterPhone
-            : v.buyer_name;
+        const betterPhone =
+          contact.phone && (!v.buyer_phone || v.buyer_phone.startsWith('LID:') || v.buyer_phone === '-')
+            ? contact.phone
+            : v.buyer_phone;
+        const candidateName = contact.name || contact.push_name;
+        const isGenericName =
+          !v.buyer_name ||
+          v.buyer_name === v.buyer_phone ||
+          v.buyer_name.startsWith('LID:') ||
+          v.buyer_name.includes('∙') ||
+          v.buyer_name.includes('•') ||
+          /^\+?\d{8,}$/.test(v.buyer_name);
+        const isCandidateClean =
+          candidateName && !candidateName.includes('∙') && !candidateName.includes('•');
+        const hasResolvedPhone = betterPhone && !betterPhone.startsWith('LID:') && betterPhone !== '-';
+        const betterName =
+          isCandidateClean && isGenericName
+            ? candidateName
+            : v.buyer_name.startsWith('LID:') && hasResolvedPhone
+              ? betterPhone
+              : v.buyer_name;
 
-      if (betterName !== v.buyer_name || betterPhone !== v.buyer_phone) {
-        updateStmt.run(betterName, betterPhone, now, v.id);
-        updatedCount += 1;
+        if (betterName !== v.buyer_name || betterPhone !== v.buyer_phone) {
+          updateStmt.run(betterName, betterPhone, now, v.id);
+          updatedCount += 1;
+        }
       }
-    }
+    });
 
     return updatedCount;
   }
@@ -801,6 +860,7 @@ export class AppDatabase {
           (SELECT COUNT(DISTINCT voter_jid) FROM votes) AS total_buyers,
           (SELECT COALESCE(SUM(qty), 0) FROM votes) AS total_qty,
           (SELECT COUNT(*) FROM chats WHERE is_group = 1) AS total_groups,
+          (SELECT COUNT(*) FROM chats WHERE is_group = 1 AND oldest_msg_id != '' AND oldest_msg_ts > 0) AS anchored_groups,
           (SELECT COUNT(*) FROM chats) AS total_chats,
           (SELECT COUNT(*) FROM pending_poll_updates) AS pending_updates
       `)

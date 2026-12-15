@@ -10,6 +10,7 @@ const state = {
   onlyGroups: false,
   groupSearch: '',
   waStatus: null,
+  stats: null,
 };
 
 const el = (id) => document.getElementById(id);
@@ -145,6 +146,7 @@ function renderWhatsAppStatus(wa) {
 
 function renderStats(stats) {
   if (!stats) return;
+  state.stats = stats;
   el('kpiPolls').textContent = stats.total_polls ?? 0;
   el('kpiBuyers').textContent = stats.total_buyers ?? 0;
   el('kpiVotes').textContent = stats.total_votes ?? 0;
@@ -256,8 +258,16 @@ function renderPollGroupsBanner(groupsWithPolls, totalGroups) {
   badge.className = hasAny ? 'pill pill-poll-active' : 'pill pill-muted';
 
   if (!hasAny) {
-    chips.innerHTML =
-      '<span class="muted-text">Belum ada grup yang terdeteksi memiliki polling saat ini. Klik <strong>Scan Riwayat Polling Grup</strong> untuk mencari polling lama di grup WA, atau buat/vote polling baru di WA.</span>';
+    const anchored = state.stats?.anchored_groups ?? 0;
+    const isConnected = state.waStatus?.status === 'connected';
+    if (isConnected && totalGroups > 0 && anchored === 0) {
+      chips.innerHTML = `<span class="muted-text">Terdeteksi ${totalGroups} grup WA, namun belum ada riwayat pesan grup yang masuk (0 grup ber-jangkar). Kirim/tunggu 1 pesan di grup WA agar polling otomatis dipindai, atau klik <strong>Logout / Ganti Akun</strong> lalu scan QR ulang untuk menarik riwayat semua grup.</span>`;
+    } else if (isConnected && anchored > 0) {
+      chips.innerHTML = `<span class="muted-text">Belum ada grup yang terdeteksi memiliki polling saat ini (${anchored} dari ${totalGroups} grup siap dipindai). Klik <strong>Scan Riwayat Polling Grup</strong> untuk mencari polling lama di grup WA, atau buat/vote polling baru di WA.</span>`;
+    } else {
+      chips.innerHTML =
+        '<span class="muted-text">Belum ada grup yang terdeteksi memiliki polling saat ini. Klik <strong>Scan Riwayat Polling Grup</strong> untuk mencari polling lama di grup WA, atau buat/vote polling baru di WA.</span>';
+    }
     return;
   }
 
@@ -714,8 +724,14 @@ function connectSSE() {
   es.addEventListener('sync', (evt) => {
     try {
       const payload = JSON.parse(evt.data);
+      const prevAnchored = state.stats?.anchored_groups ?? 0;
       renderStats(payload.stats);
-      if ((payload.stats?.total_chats ?? 0) !== state.chats.length || (payload.stats?.total_polls ?? 0) !== state.polls.length) {
+      const anchoredChanged = (payload.stats?.anchored_groups ?? 0) !== prevAnchored;
+      if (
+        (payload.stats?.total_chats ?? 0) !== state.chats.length ||
+        (payload.stats?.total_polls ?? 0) !== state.polls.length ||
+        anchoredChanged
+      ) {
         loadPollsDropdown().catch(() => {});
       }
       if (state.activeTab === 'logs') loadLogs().catch(() => {});
@@ -846,15 +862,24 @@ function bindEvents() {
 
   el('btnSyncNow').addEventListener('click', async () => {
     const btn = el('btnSyncNow');
+    const prevText = btn.textContent;
     btn.disabled = true;
+    btn.textContent = 'Syncing...';
     try {
       const res = await api('/api/wa/sync', { method: 'POST' });
-      showToast(`Sync selesai (${res.result?.groupsSynced ?? 0} grup, ${res.result?.votesProcessed ?? 0} vote diproses)`);
+      if (res.result?.error) {
+        showToast(`Sync error: ${res.result.error}`);
+      } else if (res.stats?.total_polls === 0 && res.stats?.total_groups > 0 && res.stats?.anchored_groups === 0) {
+        showToast(`Sync selesai (${res.result?.groupsSynced ?? 0} grup). Belum ada riwayat pesan grup — kirim 1 pesan di grup atau Logout & scan QR ulang.`);
+      } else {
+        showToast(`Sync selesai (${res.result?.groupsSynced ?? 0} grup, ${res.result?.votesProcessed ?? 0} vote diproses)`);
+      }
       await refreshAllData();
     } catch (err) {
       showToast(`Sync gagal: ${err.message}`);
     } finally {
       btn.disabled = false;
+      btn.textContent = prevText;
     }
   });
 

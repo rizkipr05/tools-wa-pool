@@ -172,14 +172,19 @@ export class WhatsAppService extends EventEmitter {
     this.reconnectAttempts = 0;
     this.pollTimer = null;
     this.initialSyncTimer = null;
+    this.autoHistoryScanTimer = null;
     this.isSyncing = false;
     this.isScanningHistory = false;
-    this.autoHistoryScanDone = false;
+    this.autoScannedChatJids = new Set();
+    this.pendingHistoryRecoveryByChat = new Map();
+    this.lastGroupFetchAt = 0;
+    this.suppressGroupUpdateEvent = false;
+    this._activeSyncPromise = null;
     this.isStarting = false;
     this.manualLogout = false;
     this.sessionGeneration = 0;
 
-    this.logger = pino({ level: 'silent' });
+    this.logger = pino({ level: process.env.WA_LOG_LEVEL || 'silent' });
   }
 
   getStatus() {
@@ -247,6 +252,7 @@ export class WhatsAppService extends EventEmitter {
         browser: Browsers.macOS('Chrome'),
         syncFullHistory: true,
         shouldSyncHistoryMessage: () => true,
+        enableAutoSessionRecreation: true,
         markOnlineOnConnect: false,
         connectTimeoutMs: 60000,
         defaultQueryTimeoutMs: 60000,
@@ -358,32 +364,50 @@ export class WhatsAppService extends EventEmitter {
         const statsBefore = this.db.getStats();
         let groupsInBatch = 0;
 
+        // Collect any embedded latest messages on chat objects if missing from top-level messages
+        const seenMsgIds = new Set();
+        for (const m of messages) {
+          if (m?.key?.id) seenMsgIds.add(m.key.id);
+        }
+        const allMessages = [...messages];
         for (const c of chats) {
-          if (c?.id) {
-            const isGrp = isJidGroup(c.id);
-            if (isGrp) groupsInBatch += 1;
-            this.db.upsertChat({
-              jid: c.id,
-              name: c.name || c.subject || '',
-              isGroup: isGrp,
-            });
+          for (const cm of c?.messages || []) {
+            const innerMsg = cm?.message || cm;
+            if (innerMsg?.key && (!innerMsg.key.id || !seenMsgIds.has(innerMsg.key.id))) {
+              if (innerMsg.key.id) seenMsgIds.add(innerMsg.key.id);
+              allMessages.push(innerMsg);
+            }
           }
         }
-        this.ingestContacts(contacts);
 
         let changed = false;
-        // First pass: poll creation messages so secrets exist before poll update messages
-        for (const msg of messages) {
-          if (this.ingestMessage(msg, { onlyPollCreations: true })) changed = true;
-        }
-        // Second pass: poll update messages
-        for (const msg of messages) {
-          if (this.ingestMessage(msg, { onlyPollUpdates: true })) changed = true;
-        }
+        this.db.runInTransaction(() => {
+          for (const c of chats) {
+            if (c?.id) {
+              const isGrp = isJidGroup(c.id);
+              if (isGrp) groupsInBatch += 1;
+              this.db.upsertChat({
+                jid: c.id,
+                name: c.name || c.subject || '',
+                isGroup: isGrp,
+              });
+            }
+          }
+          this.ingestContacts(contacts);
 
-        if (changed) {
-          this.db.enrichVotesFromContacts();
-        }
+          // First pass: poll creation messages so secrets exist before poll update messages
+          for (const msg of allMessages) {
+            if (this.ingestMessage(msg, { onlyPollCreations: true })) changed = true;
+          }
+          // Second pass: poll update messages
+          for (const msg of allMessages) {
+            if (this.ingestMessage(msg, { onlyPollUpdates: true })) changed = true;
+          }
+
+          if (changed) {
+            this.db.enrichVotesFromContacts();
+          }
+        });
 
         const statsAfter = this.db.getStats();
         const newPolls = Math.max(0, statsAfter.total_polls - statsBefore.total_polls);
@@ -391,10 +415,10 @@ export class WhatsAppService extends EventEmitter {
         const syncLabel = syncType != null ? `type=${syncType}` : 'history';
         const progressLabel = progress != null ? ` (${progress}%)` : '';
         console.log(
-          `[WA] History sync ${syncLabel}${progressLabel}: ${chats.length} chat (${groupsInBatch} grup), ${messages.length} pesan, +${newPolls} polling, +${newVotes} vote`
+          `[WA] History sync ${syncLabel}${progressLabel}: ${chats.length} chat (${groupsInBatch} grup), ${allMessages.length} pesan, +${newPolls} polling, +${newVotes} vote`
         );
 
-        if (chats.length > 0 || messages.length > 0 || changed) {
+        if (chats.length > 0 || allMessages.length > 0 || contacts.length > 0 || changed) {
           this.db.recordSyncRun({
             triggerType: 'history-sync',
             startedAt,
@@ -403,22 +427,13 @@ export class WhatsAppService extends EventEmitter {
             groupsSynced: groupsInBatch,
             pollsFound: statsAfter.total_polls,
             votesProcessed: newVotes,
-            notes: `History sync${progressLabel}: ${chats.length} chat, ${messages.length} pesan, +${newPolls} polling`,
+            notes: `History sync${progressLabel}: ${chats.length} chat, ${allMessages.length} pesan, +${newPolls} polling`,
           });
           this.notifyChange('history-sync');
 
-          // Automatically request deeper history for groups once after initial sync if no polls found yet
-          // Only mark autoHistoryScanDone once at least one group actually has a history anchor
-          if (!this.autoHistoryScanDone && statsAfter.total_polls === 0) {
-            const anchors = this.db.listChatsWithHistoryAnchor({ onlyGroups: true });
-            if (anchors.length > 0) {
-              this.autoHistoryScanDone = true;
-              const genAtSchedule = this.sessionGeneration;
-              setTimeout(() => {
-                if (this.sessionGeneration !== genAtSchedule || this.manualLogout) return;
-                this.scanGroupHistory({ count: 50 }).catch(() => {});
-              }, 3500);
-            }
+          // Debounced auto-scan for anchored groups not yet scanned in this session if no polls found yet
+          if (statsAfter.total_polls === 0) {
+            this.scheduleAutoHistoryScan();
           }
         }
       });
@@ -426,32 +441,45 @@ export class WhatsAppService extends EventEmitter {
       sock.ev.on('chats.upsert', (chats) => {
         if (this.sock !== sock || this.manualLogout) return;
         let added = 0;
-        for (const c of chats || []) {
-          if (c?.id) {
-            added += 1;
-            this.db.upsertChat({
-              jid: c.id,
-              name: c.name || c.subject || '',
-              isGroup: isJidGroup(c.id),
-            });
+        let changed = false;
+        this.db.runInTransaction(() => {
+          for (const c of chats || []) {
+            if (c?.id) {
+              added += 1;
+              this.db.upsertChat({
+                jid: c.id,
+                name: c.name || c.subject || '',
+                isGroup: isJidGroup(c.id),
+              });
+              for (const cm of c.messages || []) {
+                const innerMsg = cm?.message || cm;
+                if (innerMsg?.key && this.ingestMessage(innerMsg)) {
+                  changed = true;
+                }
+              }
+            }
           }
-        }
-        if (added > 0) {
+        });
+        if (changed) {
+          this.notifyChange('chats-upsert');
+        } else if (added > 0) {
           this.emit('sync', { triggerType: 'chats-upsert', groupsSynced: added, votesProcessed: 0, finishedAt: Date.now() });
         }
       });
 
       sock.ev.on('chats.update', (updates) => {
         if (this.sock !== sock || this.manualLogout) return;
-        for (const c of updates || []) {
-          if (c?.id && (c.name || c.subject)) {
-            this.db.upsertChat({
-              jid: c.id,
-              name: c.name || c.subject || '',
-              isGroup: isJidGroup(c.id),
-            });
+        this.db.runInTransaction(() => {
+          for (const c of updates || []) {
+            if (c?.id && (c.name || c.subject)) {
+              this.db.upsertChat({
+                jid: c.id,
+                name: c.name || c.subject || '',
+                isGroup: isJidGroup(c.id),
+              });
+            }
           }
-        }
+        });
       });
 
       sock.ev.on('contacts.upsert', (contacts) => {
@@ -467,29 +495,37 @@ export class WhatsAppService extends EventEmitter {
       sock.ev.on('groups.upsert', (groups) => {
         if (this.sock !== sock || this.manualLogout) return;
         this.ingestGroups(groups);
+        if (groups?.length) {
+          this.emit('sync', { triggerType: 'groups-upsert', groupsSynced: groups.length, votesProcessed: 0, finishedAt: Date.now() });
+        }
       });
 
       sock.ev.on('groups.update', (groups) => {
-        if (this.sock !== sock || this.manualLogout) return;
+        if (this.sock !== sock || this.manualLogout || this.suppressGroupUpdateEvent) return;
         this.ingestGroups(groups);
+        if (groups?.length) {
+          this.emit('sync', { triggerType: 'groups-update', groupsSynced: groups.length, votesProcessed: 0, finishedAt: Date.now() });
+        }
       });
 
       // Real-time incoming messages (poll creations & poll updates)
       sock.ev.on('messages.upsert', ({ messages = [] }) => {
         if (this.sock !== sock || this.manualLogout) return;
         let changed = false;
-        if (messages.length > 1) {
-          for (const msg of messages) {
-            if (this.ingestMessage(msg, { onlyPollCreations: true })) changed = true;
+        this.db.runInTransaction(() => {
+          if (messages.length > 1) {
+            for (const msg of messages) {
+              if (this.ingestMessage(msg, { onlyPollCreations: true, allowHistoryRecovery: true })) changed = true;
+            }
+            for (const msg of messages) {
+              if (this.ingestMessage(msg, { onlyPollUpdates: true, allowHistoryRecovery: true })) changed = true;
+            }
+          } else {
+            for (const msg of messages) {
+              if (this.ingestMessage(msg, { allowHistoryRecovery: true })) changed = true;
+            }
           }
-          for (const msg of messages) {
-            if (this.ingestMessage(msg, { onlyPollUpdates: true })) changed = true;
-          }
-        } else {
-          for (const msg of messages) {
-            if (this.ingestMessage(msg)) changed = true;
-          }
-        }
+        });
         if (changed) {
           this.notifyChange('realtime-message');
         }
@@ -583,6 +619,9 @@ export class WhatsAppService extends EventEmitter {
   async logoutAndReset({ autoReconnect = true } = {}) {
     this.manualLogout = true;
     this.sessionGeneration += 1;
+    this.autoScannedChatJids.clear();
+    this.pendingHistoryRecoveryByChat.clear();
+    this.lastGroupFetchAt = 0;
     this.stopPollingLoop();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -698,6 +737,10 @@ export class WhatsAppService extends EventEmitter {
       clearTimeout(this.initialSyncTimer);
       this.initialSyncTimer = null;
     }
+    if (this.autoHistoryScanTimer) {
+      clearTimeout(this.autoHistoryScanTimer);
+      this.autoHistoryScanTimer = null;
+    }
   }
 
   updatePollInterval(seconds) {
@@ -711,6 +754,20 @@ export class WhatsAppService extends EventEmitter {
   }
 
   async runPeriodicSync(triggerType = 'periodic') {
+    if (this.manualLogout) return { skipped: true };
+    if (this._activeSyncPromise) {
+      if (triggerType === 'manual') {
+        return this._activeSyncPromise;
+      }
+      return { skipped: true };
+    }
+    this._activeSyncPromise = this._executeSync(triggerType).finally(() => {
+      this._activeSyncPromise = null;
+    });
+    return this._activeSyncPromise;
+  }
+
+  async _executeSync(triggerType = 'periodic') {
     if (this.isSyncing || this.manualLogout) return { skipped: true };
     const startedAt = Date.now();
     const gen = this.sessionGeneration;
@@ -728,6 +785,7 @@ export class WhatsAppService extends EventEmitter {
     let notes = [];
 
     try {
+      const statsBefore = this.db.getStats();
       const unnamedPollJidsBefore = new Set(
         this.db
           .listPolls({ includeDemo: false })
@@ -736,16 +794,37 @@ export class WhatsAppService extends EventEmitter {
       );
 
       // 1. Poll WhatsApp participating groups to refresh [Client] names and member PN/LID mappings
+      // Throttle periodic groupFetchAllParticipating calls to once per 60s unless initial/manual/unnamed
+      const shouldFetchGroups =
+        triggerType === 'initial' ||
+        triggerType === 'manual' ||
+        this.lastGroupFetchAt === 0 ||
+        Date.now() - this.lastGroupFetchAt >= 60000 ||
+        unnamedPollJidsBefore.size > 0;
+
       if (activeSock && this.status === 'connected') {
-        try {
-          const groupsMap = await activeSock.groupFetchAllParticipating();
-          if (isAborted()) return { skipped: true };
-          const groupsList = Object.values(groupsMap || {});
-          this.ingestGroups(groupsList);
-          groupsSynced = groupsList.length;
-        } catch (err) {
-          if (isAborted()) return { skipped: true };
-          notes.push(`groupFetch: ${err.message}`);
+        if (shouldFetchGroups && typeof activeSock.groupFetchAllParticipating === 'function') {
+          try {
+            this.suppressGroupUpdateEvent = true;
+            const groupsMap = await Promise.race([
+              activeSock.groupFetchAllParticipating(),
+              new Promise((_, reject) =>
+                setTimeout(() => reject(new Error('Timeout mengambil daftar grup')), 15000)
+              ),
+            ]);
+            this.suppressGroupUpdateEvent = false;
+            if (isAborted()) return { skipped: true };
+            const groupsList = Object.values(groupsMap || {});
+            this.ingestGroups(groupsList);
+            groupsSynced = groupsList.length;
+            this.lastGroupFetchAt = Date.now();
+          } catch (err) {
+            this.suppressGroupUpdateEvent = false;
+            if (isAborted()) return { skipped: true };
+            notes.push(`groupFetch: ${err.message}`);
+          }
+        } else {
+          groupsSynced = statsBefore.total_groups;
         }
 
         // Resolve LIDs in existing votes/contacts via Baileys signalRepository.lidMapping when available
@@ -766,7 +845,8 @@ export class WhatsAppService extends EventEmitter {
         notes.push(`Diperkaya ${enriched} data kontak pembeli.`);
       }
 
-      const pollsFound = this.db.getStats().total_polls;
+      const statsAfter = this.db.getStats();
+      const pollsFound = statsAfter.total_polls;
       this.db.recordSyncRun({
         triggerType,
         startedAt,
@@ -783,7 +863,18 @@ export class WhatsAppService extends EventEmitter {
         this.db
           .listPolls({ includeDemo: false })
           .some((p) => unnamedPollJidsBefore.has(p.chat_jid) && p.client_name && p.client_name !== p.chat_jid);
-      if (votesProcessed > 0 || enriched > 0 || triggerType === 'manual' || triggerType === 'initial' || resolvedGroupNames) {
+      const chatsOrPollsChanged =
+        statsAfter.total_chats !== statsBefore.total_chats ||
+        statsAfter.total_polls !== statsBefore.total_polls ||
+        statsAfter.anchored_groups !== statsBefore.anchored_groups;
+      if (
+        votesProcessed > 0 ||
+        enriched > 0 ||
+        triggerType === 'manual' ||
+        triggerType === 'initial' ||
+        resolvedGroupNames ||
+        chatsOrPollsChanged
+      ) {
         this.notifyChange(`sync-${triggerType}`);
       } else {
         this.emit('sync', { triggerType, groupsSynced, votesProcessed, finishedAt: Date.now() });
@@ -811,7 +902,9 @@ export class WhatsAppService extends EventEmitter {
 
   handleConnectionOpen(sock) {
     this.reconnectAttempts = 0;
-    this.autoHistoryScanDone = false;
+    this.autoScannedChatJids.clear();
+    this.pendingHistoryRecoveryByChat.clear();
+    this.lastGroupFetchAt = 0;
     this.qrDataUrl = null;
     this.pairingCode = null;
     this.status = 'connected';
@@ -832,14 +925,14 @@ export class WhatsAppService extends EventEmitter {
     console.log(`[WA] Terhubung sebagai ${this.me.name} (${this.me.phone})`);
     this.emitStatus();
 
-    // Start periodic chat/poll polling & trigger initial sync
+    // Start periodic chat/poll polling & trigger initial sync after initial history handshake settles
     this.startPollingLoop();
     const gen = this.sessionGeneration;
     this.initialSyncTimer = setTimeout(() => {
       this.initialSyncTimer = null;
       if (this.manualLogout || gen !== this.sessionGeneration || this.sock !== sock) return;
       this.runPeriodicSync('initial').catch(() => {});
-    }, 2000);
+    }, 5000);
   }
 
   syncMeFromSocket(sock) {
@@ -920,6 +1013,7 @@ export class WhatsAppService extends EventEmitter {
       if (p.creator_lid?.endsWith('@lid')) unresolvedLids.add(p.creator_lid);
     }
 
+    const resolvedContacts = [];
     for (const lid of unresolvedLids) {
       let pn = null;
       // 1. Try Baileys signalRepository lidMapping
@@ -947,12 +1041,20 @@ export class WhatsAppService extends EventEmitter {
       }
       if (pn) {
         const normPn = normalizeJid(pn);
-        this.db.upsertContact({
+        resolvedContacts.push({
           jid: normPn,
           lid,
           phone: extractPhoneNumber(normPn),
         });
       }
+    }
+
+    if (resolvedContacts.length > 0) {
+      this.db.runInTransaction(() => {
+        for (const c of resolvedContacts) {
+          this.db.upsertContact(c);
+        }
+      });
     }
   }
 
@@ -975,7 +1077,50 @@ export class WhatsAppService extends EventEmitter {
     }
   }
 
-  async scanGroupHistory({ chatJid = '', count = 50 } = {}) {
+  scheduleAutoHistoryScan(delayMs = 4000) {
+    if (this.autoHistoryScanTimer) {
+      clearTimeout(this.autoHistoryScanTimer);
+    }
+    const genAtSchedule = this.sessionGeneration;
+    this.autoHistoryScanTimer = setTimeout(() => {
+      this.autoHistoryScanTimer = null;
+      if (this.sessionGeneration !== genAtSchedule || this.manualLogout) return;
+      if (this.status !== 'connected' || this.db.getStats().total_polls > 0) return;
+      this.scanGroupHistory({ count: 50, onlyUnscanned: true }).catch(() => {});
+    }, delayMs);
+    this.autoHistoryScanTimer.unref?.();
+  }
+
+  requestGroupHistoryRecovery(chatJid, reason = 'missing-poll') {
+    const normChat = normalizeJid(chatJid);
+    if (!normChat || !isJidGroup(normChat) || this.manualLogout) return;
+    if (!this.sock || this.status !== 'connected' || typeof this.sock.fetchMessageHistory !== 'function') return;
+
+    const now = Date.now();
+    const lastReq = this.pendingHistoryRecoveryByChat.get(normChat) || 0;
+    if (reason === 'new-anchor' && this.autoScannedChatJids.has(normChat)) return;
+    if (now - lastReq < 60_000) return;
+
+    this.pendingHistoryRecoveryByChat.set(normChat, now);
+    this.autoScannedChatJids.add(normChat);
+
+    const targets = this.db.listChatsWithHistoryAnchor({ onlyGroups: false, chatJid: normChat });
+    if (targets.length === 0) return;
+    const target = targets[0];
+    this.sock
+      .fetchMessageHistory(
+        50,
+        {
+          remoteJid: target.jid,
+          id: target.oldest_msg_id,
+          fromMe: target.oldest_msg_from_me === 1,
+        },
+        target.oldest_msg_ts
+      )
+      .catch(() => {});
+  }
+
+  async scanGroupHistory({ chatJid = '', count = 50, onlyUnscanned = false } = {}) {
     if (this.isScanningHistory) {
       return { ok: true, skipped: true, requested: 0, message: 'Pemindaian riwayat sedang berjalan.' };
     }
@@ -984,15 +1129,24 @@ export class WhatsAppService extends EventEmitter {
       throw new Error('WhatsApp belum terhubung untuk memindai riwayat pesan.');
     }
 
-    const targets = this.db.listChatsWithHistoryAnchor({
+    let targets = this.db.listChatsWithHistoryAnchor({
       onlyGroups: !chatJid,
       chatJid,
     });
+    if (onlyUnscanned && !chatJid) {
+      targets = targets.filter((t) => !this.autoScannedChatJids.has(t.jid));
+    }
     if (targets.length === 0) {
+      const totalGroups = this.db.getStats().total_groups;
       return {
         ok: true,
         requested: 0,
-        message: 'Belum ada pesan jangkar (anchor) di grup ini. Coba kirim/tunggu 1 pesan atau logout & scan QR ulang.',
+        message:
+          totalGroups > 0
+            ? 'Belum ada grup ber-jangkar (0 dari ' +
+              totalGroups +
+              ' grup memiliki riwayat pesan). Kirim/tunggu 1 pesan di grup target atau Logout & scan QR ulang.'
+            : 'Belum ada pesan jangkar (anchor) di grup ini. Coba kirim/tunggu 1 pesan atau logout & scan QR ulang.',
       };
     }
 
@@ -1009,6 +1163,7 @@ export class WhatsAppService extends EventEmitter {
         if (this.manualLogout || gen !== this.sessionGeneration || this.sock !== activeSock) {
           break;
         }
+        this.autoScannedChatJids.add(target.jid);
         try {
           await activeSock.fetchMessageHistory(
             clampedCount,
@@ -1024,7 +1179,7 @@ export class WhatsAppService extends EventEmitter {
           failed += 1;
         }
         if (targets.length > 1) {
-          await new Promise((r) => setTimeout(r, 300));
+          await new Promise((r) => setTimeout(r, 250));
         }
       }
 
@@ -1057,60 +1212,66 @@ export class WhatsAppService extends EventEmitter {
 
   // --- Ingestion helpers ---
   ingestContacts(contacts) {
-    for (const c of contacts || []) {
-      if (!c) continue;
-      const pnJid = c.phoneNumber
-        ? normalizeJid(c.phoneNumber)
-        : c.id?.endsWith('@s.whatsapp.net')
-          ? normalizeJid(c.id)
-          : '';
-      const lidJid = c.lid
-        ? normalizeJid(c.lid)
-        : c.id?.endsWith('@lid')
-          ? normalizeJid(c.id)
-          : '';
-      if (!pnJid && !lidJid) continue;
-      this.db.upsertContact({
-        jid: pnJid || lidJid,
-        lid: lidJid,
-        phone: pnJid ? extractPhoneNumber(pnJid) : '',
-        name: c.name || c.verifiedName || '',
-        pushName: c.notify || '',
-      });
-    }
+    if (!contacts || contacts.length === 0) return;
+    this.db.runInTransaction(() => {
+      for (const c of contacts) {
+        if (!c) continue;
+        const pnJid = c.phoneNumber
+          ? normalizeJid(c.phoneNumber)
+          : c.id?.endsWith('@s.whatsapp.net')
+            ? normalizeJid(c.id)
+            : '';
+        const lidJid = c.lid
+          ? normalizeJid(c.lid)
+          : c.id?.endsWith('@lid')
+            ? normalizeJid(c.id)
+            : '';
+        if (!pnJid && !lidJid) continue;
+        this.db.upsertContact({
+          jid: pnJid || lidJid,
+          lid: lidJid,
+          phone: pnJid ? extractPhoneNumber(pnJid) : '',
+          name: c.name || c.verifiedName || '',
+          pushName: c.notify || '',
+        });
+      }
+    });
   }
 
   ingestGroups(groups) {
-    for (const g of groups || []) {
-      if (!g?.id) continue;
-      this.db.upsertChat({
-        jid: g.id,
-        name: g.subject || g.name || '',
-        isGroup: true,
-      });
+    if (!groups || groups.length === 0) return;
+    this.db.runInTransaction(() => {
+      for (const g of groups) {
+        if (!g?.id) continue;
+        this.db.upsertChat({
+          jid: g.id,
+          name: g.subject || g.name || '',
+          isGroup: true,
+        });
 
-      for (const p of g.participants || []) {
-        const pnJid = p.phoneNumber
-          ? normalizeJid(p.phoneNumber)
-          : p.id?.endsWith('@s.whatsapp.net')
-            ? normalizeJid(p.id)
-            : '';
-        const lidJid = p.lid
-          ? normalizeJid(p.lid)
-          : p.id?.endsWith('@lid')
-            ? normalizeJid(p.id)
-            : '';
-        if (pnJid || lidJid) {
-          this.db.upsertContact({
-            jid: pnJid || lidJid,
-            lid: lidJid,
-            phone: pnJid ? extractPhoneNumber(pnJid) : '',
-            name: p.name || '',
-            pushName: p.notify || '',
-          });
+        for (const p of g.participants || []) {
+          const pnJid = p.phoneNumber
+            ? normalizeJid(p.phoneNumber)
+            : p.id?.endsWith('@s.whatsapp.net')
+              ? normalizeJid(p.id)
+              : '';
+          const lidJid = p.lid
+            ? normalizeJid(p.lid)
+            : p.id?.endsWith('@lid')
+              ? normalizeJid(p.id)
+              : '';
+          if (pnJid || lidJid) {
+            this.db.upsertContact({
+              jid: pnJid || lidJid,
+              lid: lidJid,
+              phone: pnJid ? extractPhoneNumber(pnJid) : '',
+              name: p.name || '',
+              pushName: p.notify || '',
+            });
+          }
         }
       }
-    }
+    });
   }
 
   extractParticipantInfo(key, pushName = '') {
@@ -1118,10 +1279,13 @@ export class WhatsAppService extends EventEmitter {
     const isGroup = isJidGroup(remoteJid);
     let primary = '';
     let alt = '';
+    const extraCandidates = [];
 
     if (key?.fromMe && this.me) {
-      primary = this.me.id || this.me.lid || '';
-      alt = this.me.lid || '';
+      primary = this.me.id || this.me.lid || normalizeJid(key?.participant || '');
+      alt = this.me.lid || normalizeJid(key?.participantAlt || '');
+      if (key?.participant) extraCandidates.push(normalizeJid(key.participant));
+      if (key?.participantAlt) extraCandidates.push(normalizeJid(key.participantAlt));
     } else if (isGroup) {
       primary = normalizeJid(key?.participant || '');
       alt = normalizeJid(key?.participantAlt || '');
@@ -1130,8 +1294,9 @@ export class WhatsAppService extends EventEmitter {
       alt = normalizeJid(key?.remoteJidAlt || '');
     }
 
-    const pnJid = [primary, alt].find((j) => j && j.endsWith('@s.whatsapp.net')) || '';
-    const lidJid = [primary, alt].find((j) => j && j.endsWith('@lid')) || '';
+    const allRaw = [primary, alt, ...extraCandidates].filter(Boolean);
+    const pnJid = allRaw.find((j) => j.endsWith('@s.whatsapp.net')) || '';
+    const lidJid = allRaw.find((j) => j.endsWith('@lid')) || '';
 
     if (pnJid || lidJid) {
       this.db.upsertContact({
@@ -1145,22 +1310,31 @@ export class WhatsAppService extends EventEmitter {
     return {
       voterJid: pnJid || primary || lidJid,
       voterLid: lidJid,
-      allCandidates: [primary, alt, pnJid, lidJid].filter(Boolean),
+      allCandidates: Array.from(new Set([...allRaw, pnJid, lidJid].filter(Boolean))),
     };
   }
 
-  ingestMessage(msg, { onlyPollCreations = false, onlyPollUpdates = false } = {}) {
+  ingestMessage(
+    msg,
+    { onlyPollCreations = false, onlyPollUpdates = false, allowHistoryRecovery = false } = {}
+  ) {
     if (!msg?.key) return false;
 
-    const chatJid = normalizeJid(msg.key.remoteJid);
-    if (!chatJid || chatJid === 'status@broadcast') return false;
+    const effectiveKey =
+      msg.key.participant || !msg.participant ? msg.key : { ...msg.key, participant: msg.participant };
+
+    const chatJid = normalizeJid(effectiveKey.remoteJid);
+    if (!chatJid || chatJid === 'status@broadcast' || chatJid.endsWith('@newsletter')) return false;
+
+    const isGroup = isJidGroup(chatJid);
+    const hadAnchorBefore = allowHistoryRecovery && isGroup ? this.db.hasChatHistoryAnchor(chatJid) : true;
 
     const msgTsMs = toTimestampMs(msg.messageTimestamp, Date.now());
-    if (!onlyPollUpdates && msg.key.id && msgTsMs > 0) {
+    if (!onlyPollUpdates && effectiveKey.id && msgTsMs > 0) {
       this.db.recordChatOldestMessage({
         chatJid,
-        msgId: msg.key.id,
-        fromMe: !!msg.key.fromMe,
+        msgId: effectiveKey.id,
+        fromMe: !!effectiveKey.fromMe,
         timestampMs: msgTsMs,
       });
     }
@@ -1168,14 +1342,14 @@ export class WhatsAppService extends EventEmitter {
     if (!msg?.message) return false;
 
     // Record sender pushName even on non-poll messages so buyer names are richer
-    const senderInfo = this.extractParticipantInfo(msg.key, msg.pushName || '');
+    const senderInfo = this.extractParticipantInfo(effectiveKey, msg.pushName || '');
     let changed = false;
 
     // 1. Poll Creation Message
     if (!onlyPollUpdates) {
       const pollCreation = extractPollCreation(msg.message);
       if (pollCreation) {
-        const pollId = msg.key.id;
+        const pollId = effectiveKey.id;
         this.db.upsertPoll({
           pollId,
           chatJid,
@@ -1203,7 +1377,7 @@ export class WhatsAppService extends EventEmitter {
         // If historical poll message already carries pre-decrypted pollUpdates, ingest them!
         if (Array.isArray(msg.pollUpdates) && msg.pollUpdates.length > 0) {
           for (const pu of msg.pollUpdates) {
-            if (this.ingestPreDecryptedPollUpdate(pollId, msg.key, pu)) {
+            if (this.ingestPreDecryptedPollUpdate(pollId, effectiveKey, pu)) {
               changed = true;
             }
           }
@@ -1215,7 +1389,7 @@ export class WhatsAppService extends EventEmitter {
         }
 
         // Fetch group metadata if this group doesn't have a readable name yet
-        if (isJidGroup(chatJid) && !this.db.getChatName(chatJid)) {
+        if (isGroup && !this.db.getChatName(chatJid)) {
           this.fetchGroupNameIfMissing(chatJid).catch(() => {});
         }
       }
@@ -1232,7 +1406,7 @@ export class WhatsAppService extends EventEmitter {
         const encIv = toBuffer(pollUpdate.vote?.encIv);
 
         const poll = this.db.getPollById(pollId);
-        const voterPushName = msg.key.fromMe ? this.me?.name || msg.pushName || '' : msg.pushName || '';
+        const voterPushName = effectiveKey.fromMe ? this.me?.name || msg.pushName || '' : msg.pushName || '';
 
         if (poll && poll.message_secret_b64 && encPayload && encIv) {
           const decrypted = this.tryDecryptVote({
@@ -1254,7 +1428,7 @@ export class WhatsAppService extends EventEmitter {
               votedAtMs: senderTsMs,
             });
             this.db.logMessage({
-              msgId: msg.key.id || `${pollId}_${senderInfo.voterJid}_${senderTsMs}`,
+              msgId: effectiveKey.id || `${pollId}_${senderInfo.voterJid}_${senderTsMs}`,
               chatJid,
               senderJid: senderInfo.voterJid,
               msgType: 'poll_vote',
@@ -1266,7 +1440,7 @@ export class WhatsAppService extends EventEmitter {
             // Queue for retry once LID/PN mapping or creator info resolves
             this.db.enqueuePendingPollUpdate({
               pollId,
-              msgId: msg.key.id || `${pollId}_${senderTsMs}`,
+              msgId: effectiveKey.id || `${pollId}_${senderTsMs}`,
               chatJid,
               voterJid: senderInfo.voterJid,
               voterLid: senderInfo.voterLid,
@@ -1281,7 +1455,7 @@ export class WhatsAppService extends EventEmitter {
           // Poll creation message hasn't arrived yet; queue for periodic polling worker
           this.db.enqueuePendingPollUpdate({
             pollId,
-            msgId: msg.key.id || `${pollId}_${senderTsMs}`,
+            msgId: effectiveKey.id || `${pollId}_${senderTsMs}`,
             chatJid,
             voterJid: senderInfo.voterJid,
             voterLid: senderInfo.voterLid,
@@ -1291,7 +1465,18 @@ export class WhatsAppService extends EventEmitter {
             senderTsMs,
             creationKey,
           });
+          if (allowHistoryRecovery && isGroup) {
+            this.requestGroupHistoryRecovery(chatJid, 'missing-poll');
+          }
         }
+      }
+    }
+
+    // If a live group message just established the first anchor for a group without polls, auto-scan its recent history once
+    if (allowHistoryRecovery && isGroup && !hadAnchorBefore && this.db.hasChatHistoryAnchor(chatJid)) {
+      const hasPollInGroup = this.db.listPolls({ includeDemo: false }).some((p) => p.chat_jid === chatJid);
+      if (!hasPollInGroup) {
+        this.requestGroupHistoryRecovery(chatJid, 'new-anchor');
       }
     }
 
@@ -1306,6 +1491,7 @@ export class WhatsAppService extends EventEmitter {
     const voterInfo = this.extractParticipantInfo(
       {
         remoteJid: updateKey.remoteJid || pollKey?.remoteJid || poll.chat_jid,
+        remoteJidAlt: updateKey.remoteJidAlt,
         fromMe: updateKey.fromMe,
         participant: updateKey.participant,
         participantAlt: updateKey.participantAlt,
